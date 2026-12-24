@@ -26,8 +26,7 @@ namespace KKR
 		const std::complex<double> kappa((E >= 0 ? sqrt(2. * E) : 0), (E < 0 ? sqrt(-2. * E) : 0));
 		const std::complex<double> kappaR = kappa * m_R;
 
-		const int lMax = static_cast<int>(ratios.size());
-		for (int l = 0; l <= lMax; ++l)
+		for (unsigned int l = 0; l < ratios.size(); ++l)
 		{
 			const double logDeriv = ratios[l] - m_oneOverR;
 

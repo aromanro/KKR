@@ -1,7 +1,9 @@
 #pragma once
 
 #include <vector>
-#include <algorithm> 
+#include <algorithm>
+#include <cmath>
+#include <limits>
 
 namespace KKR {
 
@@ -77,7 +79,7 @@ namespace KKR {
 		NumerovFunctionNonUniformGrid(const Potential& pot, double delta, double Rmax, size_t numPoints)
 			: m_pot(pot), m_delta(delta)
 		{
-			Rp = Rmax / (exp((numPoints - 1) * delta) - 1);
+			Rp = Rmax / std::expm1((numPoints - 1) * delta);
 			const double Rp2 = Rp * Rp;
 
 			twodelta = 2. * m_delta;
@@ -139,12 +141,7 @@ namespace KKR {
 		inline double GetMaxRadius(double E, size_t maxIndex) const
 		{
 			double val = GetBoundaryValueFar(static_cast<double>(maxIndex), E);
-			if (val > MaxRadiusLimit)
-			{
-				const double position = Rp * (exp(maxIndex * m_delta) - 1.);
-
-				return position;
-			}
+			if (val > MaxRadiusLimit) return GetPosition(maxIndex);
 
 			size_t minIndex = 1;
 			while (maxIndex - minIndex > 1)
@@ -157,12 +154,12 @@ namespace KKR {
 					minIndex = midIndex;
 			}
 			
-			return Rp * (exp(maxIndex * m_delta) - 1.);
+			return GetPosition(maxIndex);
 		}
 
 		inline double GetDerivativeStep(int posIndex, double /*h*/) const
 		{
-			return Rp * exp(posIndex * m_delta) * (1. - exp(-m_delta));
+			return Rp * exp(posIndex * m_delta) * -std::expm1(-m_delta);
 		}
 
 		inline double GetWavefunctionValue(size_t posIndex, double value) const
@@ -181,7 +178,7 @@ namespace KKR {
 	private:
 		inline double GetPosition(size_t posIndex) const
 		{
-			return Rp * (exp(posIndex * m_delta) - 1.);
+			return Rp * std::expm1(posIndex * m_delta);
 		}
 
 		const Potential& m_pot;
@@ -223,32 +220,25 @@ namespace KKR {
 				steps = static_cast<long int>(endPoint);
 			}
 
-			double position = 0;
-			double solution = 0;
-			double wprev = 0;
-
-			double oldSolution = 0;
-
-			position += h;
-			solution = function.GetBoundaryValueZero(position, l);
+			double oldSolution = 0.;
+			double position = h;
+			double solution = function.GetBoundaryValueZero(position, l);
 			double funcVal = function(l, E, position, 1);
 			double w = (1 - h2p12 * funcVal) * solution;
+			// Accumulate curvature in the first difference to retain precision on fine grids.
+			double dw = w; // w(0) = 0
 
 			for (long int i = 2; i <= steps; ++i)
 			{
-				const double wnext = 2. * w - wprev + h2 * solution * funcVal;
-
+				dw += h2 * solution * funcVal;
+				w += dw;
 				position = h * i;
-
-				wprev = w;
-				w = wnext;
-
 				funcVal = function(l, E, position, i);
 
 				oldSolution = solution;
 				solution = getU(w, funcVal);
 
-				if (abs(solution) == std::numeric_limits<double>::infinity() || isnan(solution))
+				if (!std::isfinite(solution))
 					return std::numeric_limits<double>::infinity();
 			}
 			

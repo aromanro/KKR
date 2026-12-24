@@ -6,6 +6,7 @@
 *.log
 *.tlog
 *.txt
+!/tests/CMakeLists.txt
 *.idb
 *.pdb
 *.exe

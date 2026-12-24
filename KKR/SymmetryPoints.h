@@ -39,6 +39,8 @@ namespace KKR
 	public:
 		SymmetryPoints();
 
+		// Include both endpoints. Return one zero-based index per segment start.
+		// The chart places the last label at nrPoints - 1. Invalid paths yield empty outputs.
 		std::vector<Vector3D<double>> GeneratePoints(const std::vector<std::string>& path, unsigned int nrPoints, std::vector<unsigned int>& symmetryPointsPositions);
 
 	private:

@@ -1,5 +1,8 @@
 #include "SymmetryPoints.h"
 
+#include <algorithm>
+#include <cmath>
+
 namespace KKR
 {
 
@@ -15,41 +18,52 @@ namespace KKR
 
 	std::vector<Vector3D<double>> SymmetryPoints::GeneratePoints(const std::vector<std::string>& path, unsigned int nrPoints, std::vector<unsigned int>& symmetryPointsPositions)
 	{
-		std::vector<Vector3D<double>> result;
-
 		symmetryPointsPositions.clear();
-		symmetryPointsPositions.reserve(path.size());
+		if (path.size() < 2 || nrPoints < path.size()) return {};
 
-		if (nrPoints <= path.size() * 2 + 1) return result;
+		struct Vertex
+		{
+			Vector3D<double> position;
+			double distance;
+		};
+		std::vector<Vertex> vertices;
+		vertices.reserve(path.size());
+		double length = 0.;
+		for (const auto& label : path)
+		{
+			const auto point = symmetryPoints.find(label);
+			if (point == symmetryPoints.end()) return {};
 
+			const auto& position = point->second.position;
+			if (!vertices.empty())
+			{
+				if (position == vertices.back().position) return {};
+				length += (position - vertices.back().position).Length();
+			}
+			vertices.push_back({position, length});
+		}
+
+		std::vector<Vector3D<double>> result;
 		result.reserve(nrPoints);
+		symmetryPointsPositions.reserve(path.size() - 1);
 
-		double length = 0;
-
-		for (unsigned int i = 1; i < path.size(); ++i)
+		// Round cumulative distances so the whole path spans exactly nrPoints - 1
+		// intervals. Keep at least one interval for each remaining segment.
+		for (std::size_t i = 1; i < vertices.size(); ++i)
 		{
-			const Vector3D<double> dif = symmetryPoints[path[i]].position - symmetryPoints[path[i - 1LL]].position;
-			length += dif.Length();
+			const auto first = static_cast<unsigned int>(result.size());
+			symmetryPointsPositions.push_back(first);
+			const auto target = static_cast<unsigned int>(std::round(vertices[i].distance / length * (nrPoints - 1)));
+			const auto latest = nrPoints - static_cast<unsigned int>(vertices.size() - i);
+			const auto intervals = std::clamp(target, first + 1, latest) - first;
+
+			// Each segment includes its start. The next segment supplies the shared endpoint.
+			const auto& start = vertices[i - 1].position;
+			const auto step = (vertices[i].position - start) / intervals;
+			for (unsigned int j = 0; j < intervals; ++j)
+				result.push_back(start + step * j);
 		}
-
-		const double stepSize = length / (nrPoints - 1LL);
-
-		for (unsigned int i = 1; i < path.size(); ++i)
-		{
-			const Vector3D startPos(symmetryPoints[path[i - 1LL]].position);
-			const Vector3D dif(symmetryPoints[path[i]].position - startPos);
-			const double difLength = dif.Length();
-
-			Vector3D stepVec(dif / difLength * stepSize);
-
-			if (1 == i) symmetryPointsPositions.push_back(0);
-			else symmetryPointsPositions.push_back(static_cast<unsigned int>(result.size() + 1));
-
-			for (Vector3D pos = startPos; (pos - startPos).Length() < difLength; pos += stepVec)
-				result.push_back(pos);
-		}
-
-
+		result.push_back(vertices.back().position);
 		return result;
 	}
 
