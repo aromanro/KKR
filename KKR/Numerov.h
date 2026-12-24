@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <stdexcept>
 
 namespace KKR {
 
@@ -201,24 +202,7 @@ namespace KKR {
 
 		inline double SolveSchrodinger(double endPoint, unsigned int l, double E, long int steps)
 		{
-			if (NumerovFunction::IsUniform())
-			{
-				h = endPoint / steps;
-				h2 = h * h;
-				h2p12 = h2 / 12.;
-
-				endPoint = std::min(endPoint, function.GetMaxRadius(E, steps));
-				steps = static_cast<long int>(endPoint / h);
-			}
-			else
-			{
-				h = 1;
-				h2 = 1;
-				h2p12 = 1. / 12.;
-
-				endPoint = std::min(endPoint, function.GetMaxRadiusIndex(E, steps, 1));
-				steps = static_cast<long int>(endPoint);
-			}
+			steps = prepareGrid(endPoint, steps);
 
 			double oldSolution = 0.;
 			double position = h;
@@ -251,6 +235,23 @@ namespace KKR {
 		NumerovFunction function;
 
 	private:
+		// These outward sweeps match at the requested muffin-tin boundary.
+		// A far-field decay cutoff would give values at a different radius.
+		inline long int prepareGrid(double endPoint, long int steps)
+		{
+			const bool uniform = NumerovFunction::IsUniform();
+			if (steps < 1 || !(endPoint > 0.) || (!uniform && endPoint < 1.))
+				throw std::invalid_argument("Numerov integration needs at least one interval.");
+
+			h = uniform ? endPoint / steps : 1.;
+			h2 = h * h;
+			h2p12 = h2 / 12.;
+
+			// Only the exponential grid takes an index. On a uniform grid
+			// converting the radius back to an index can lose the last interval.
+			return uniform ? steps : static_cast<long int>(std::min(endPoint, static_cast<double>(steps)));
+		}
+
 		// 2.13
 		inline double getU(double w, double funcVal) const
 		{
