@@ -1,261 +1,170 @@
 #include "BandStructure.h"
 
-#include "ChemUtils.h"
+#include <algorithm>
+#include <cmath>
+#include <future>
 
 namespace KKR
 {
-	void BandStructure::SetPotential(Potential& potential, int numerovGridNodes, double Rp, double deltaGrid)
+	namespace
 	{
-		potential.m_potentialValues.resize(numerovGridNodes);
-		for (int i = 0; i < numerovGridNodes; ++i)
+		constexpr double minEnergy = -0.05;
+		constexpr double energyStep = 0.001;
+		constexpr int intervals = 850; // include the 0.8 Ha endpoint
+		constexpr int lMax = 2; // s, p, d channels
+		constexpr int radialIntervals = 2000;
+		constexpr double deltaGrid = 0.005;
+		constexpr double energyTolerance = 1E-9;
+		using Ratios = std::vector<double>;
+
+		double Energy(int i) { return minEnergy + i * energyStep; }
+
+		// Share radial data at mesh points between all k-points. During refinement
+		// solve again at the trial energy, since u'/u can have poles between samples.
+		class RadialGrid
 		{
-			//const double r = i * dr; // for uniform grid
-			const double r = Rp * (exp(i * deltaGrid) - 1.); // for non uniform grid
-			potential.m_potentialValues[i] = -Pseudopotential::VeffCu(r) / r;
-		}
-	}
-
-	void BandStructure::ComputeSchrodinger(std::vector<std::future<void>>& tasks, Potential& potential, std::vector<std::vector<double>>& ratios, int numIntervals, int numerovGridNodes, int numerovIntervals, double deltaGrid, double minE, double dE, int lMax, const std::atomic_bool& terminate, const Options& options)
-	{
-		std::launch launchType = options.nrThreads == 1 ? std::launch::deferred : std::launch::async;
-
-		int startPos = 0;
-		int step = ceil(static_cast<double>(numIntervals) / options.nrThreads);
-		if (step < 1) step = 1;
-		int nextPos;
-
-		for (int t = 0; t < options.nrThreads; ++t, startPos = nextPos)
-		{
-			if (t == options.nrThreads - 1) nextPos = numIntervals;
-			else nextPos = startPos + step;
-
-			if (nextPos > numIntervals) nextPos = numIntervals;
-
-			tasks[t] = std::async(launchType, [this, &potential, numerovGridNodes, &ratios, startPos, nextPos, minE, dE, lMax, numerovIntervals, deltaGrid, &terminate]()->void
+		public:
+			RadialGrid(double radius, const Pseudopotential& table) : R(radius)
+			{
+				const double Rp = R / std::expm1(radialIntervals * deltaGrid);
+				potential.m_potentialValues.resize(radialIntervals + 1);
+				// The Numerov sweep starts at node 1. Never evaluate -VeffCu(r)/r at zero.
+				for (int i = 1; i <= radialIntervals; ++i)
 				{
-					//Numerov<NumerovFunctionRegularGrid> numerov(potential, 0, m_Rmax, numerovGridNodes);
-					Numerov<NumerovFunctionNonUniformGrid> numerov(potential, deltaGrid, m_Rmax, numerovGridNodes);
+					const double r = Rp * std::expm1(i * deltaGrid);
+					potential.m_potentialValues[i] = table.IsValid() ? table.Value(r) : -Pseudopotential::VeffCu(r) / r;
+				}
+			}
 
-					for (int posE = startPos; posE < nextPos && !terminate; ++posE)
+			Ratios Solve(double E) const
+			{
+				Numerov<NumerovFunctionNonUniformGrid> solver(potential, deltaGrid, R, radialIntervals + 1);
+				Ratios values(lMax + 1);
+				for (int l = 0; l <= lMax; ++l)
+					values[l] = solver.SolveSchrodinger(radialIntervals, l, E, radialIntervals);
+				return values;
+			}
+
+			void Prepare(const std::atomic_bool& terminate)
+			{
+				for (int i = 0; i <= intervals && !terminate; ++i)
+				{
+					samples.push_back(Solve(Energy(i)));
+					if (i == 0) continue;
+					for (int l = 0; l <= lMax; ++l)
 					{
-						const double E = minE + posE * dE;
-
-						ratios[posE].resize(lMax + 1LL);
-						for (int l = 0; l <= lMax && !terminate; ++l)
+						// At a genuine phase-shift pole atan(kappa^(2l+1) cot(delta_l))
+						// wraps by pi. A node of u alone does not produce a jump.
+						const auto angle = [this, l](double E, const Ratios& v) {
+							return std::atan(Lambda::ScatteringTerm(E, R, l, v[l]));
+						};
+						double lo = Energy(i - 1), hi = Energy(i);
+						double a = angle(lo, samples[i - 1]), b = angle(hi, samples[i]);
+						const double halfPi = std::acos(-1.) / 2.;
+						if (std::abs(a - b) <= halfPi) continue;
+						while (hi - lo > energyTolerance * 0.1)
 						{
-							// first parameter: pass m_Rmax for uniform grid, pass numerovIntervals for non-uniform (in this case the step is 1, so max radius is numerovIntervals)
-							ratios[posE][l] = numerov.SolveSchrodinger(/*m_Rmax*/numerovIntervals, l, E, numerovIntervals);
+							const double mid = 0.5 * (lo + hi);
+							const double c = angle(mid, Solve(mid));
+							if (std::abs(c - a) > halfPi) { hi = mid; b = c; }
+							else { lo = mid; a = c; }
 						}
+						if (std::abs(a - b) > halfPi) phasePoles.push_back(0.5 * (lo + hi));
 					}
 				}
-			);
-		}
+			}
 
-		for (auto& task : tasks)
-			task.get();
+			std::vector<Ratios> samples;
+			std::vector<double> phasePoles;
+
+		private:
+			double R;
+			Potential potential;
+		};
+
+		// Each eigenvalue crossing from positive to negative increases the
+		// negative count by one. Count only on continuous intervals. A jump
+		// across a free Green function or scattering pole is not a band.
+		void FindBands(Lambda& matrix, const Vector3D<double>& k, const std::vector<Vector3D<double>>& basis,
+			const CG::Coefficients& coeffs, const RadialGrid& radial, std::vector<double>& bands,
+			const std::atomic_bool& terminate)
+		{
+			const auto count = [&](double E, const Ratios& values) {
+				matrix.Compute(E, k, values, coeffs);
+				return matrix.NegativeEigenvalues();
+			};
+
+			std::vector<double> poles = radial.phasePoles;
+			for (const auto& G : basis)
+			{
+				const auto q = k + G;
+				const double pole = 0.5 * (q * q);
+				if (pole <= Energy(intervals)) poles.push_back(pole);
+			}
+			std::sort(poles.begin(), poles.end());
+
+			int i = 0;
+			double start = minEnergy;
+			auto search = [&](double end) {
+				if (end <= start || terminate) return;
+				double last = start;
+				int previous = count(start, radial.Solve(start));
+				auto advance = [&](double E, const Ratios& values) {
+					const int current = count(E, values);
+					// A bracket may contain several roots, including exact degeneracies.
+					for (int target = previous + 1; target <= current && !terminate; ++target)
+					{
+						double lo = last, hi = E;
+						while (hi - lo > energyTolerance && !terminate)
+						{
+							const double mid = 0.5 * (lo + hi);
+							if (count(mid, radial.Solve(mid)) < target) lo = mid;
+							else hi = mid;
+						}
+						if (!terminate) bands.push_back(0.5 * (lo + hi));
+					}
+					last = E;
+					previous = current;
+				};
+				while (i <= intervals && Energy(i) <= start) ++i;
+				while (i <= intervals && Energy(i) < end && !terminate)
+				{
+					advance(Energy(i), radial.samples[i]);
+					++i;
+				}
+				if (!terminate) advance(end, radial.Solve(end));
+			};
+
+			for (double pole : poles)
+			{
+				search(pole - energyTolerance);
+				start = pole + energyTolerance;
+			}
+			search(Energy(intervals));
+		}
 	}
 
 	std::vector<std::vector<double>> BandStructure::Compute(const std::atomic_bool& terminate, const Options& options)
 	{
-		const double minE = -0.05;
-		const double maxE = 0.8;
-
-		const double dE = 1E-3;
-		const int numerovIntervals = 2000;
-		const int numIntervals = static_cast<int>((maxE - minE) / dE);
-
-		const int numerovGridNodes = numerovIntervals + 1;
-
-		const double dr = m_Rmax / numerovIntervals;
-
-		const size_t lMax = 2; // this is high enough for this toy program
-
-		// the limits depend on energy step and lMax
-		double smallMinLimit = 1E5;
-		double detLim = 1E50;
-		double ctgLimit = 1E-4;
-		if (3 == lMax)
-		{
-			smallMinLimit = 1E27;
-			detLim = 1E70;
-			ctgLimit = 5 * 1E-5;
-		}
-
-
-		// the following two are needed for the non-uniform grid computations
-		const double deltaGrid = 0.005;
-		const double Rp = m_Rmax / (exp(numerovIntervals * deltaGrid) - 1.);
-
-		std::vector<std::vector<double>> res;
-		std::vector<std::vector<double>> ratios(numIntervals);
-
-		// First, compute psi'/psi at muffin boundary, for each energy
-
-		Potential potential;
-		SetPotential(potential, numerovGridNodes, Rp, deltaGrid);
-
-		std::vector<std::future<void>> tasks(options.nrThreads);
-
-		ComputeSchrodinger(tasks, potential, ratios, numIntervals, numerovGridNodes, numerovIntervals, deltaGrid, minE, dE, lMax, terminate, options);
-
-		if (terminate) return res;
-
-		// now compute the spectrum for each k point along the path
-		ComputeBandstructure(tasks, res, ratios, numIntervals, minE, dE, lMax, terminate, options, smallMinLimit, detLim, ctgLimit);
-
-		return res;
-	}
-
-	void BandStructure::ComputeBandstructure(std::vector<std::future<void>>& tasks, std::vector<std::vector<double>>& res, std::vector<std::vector<double>>& ratios, int numIntervals, double minE, double dE, int lMax, const std::atomic_bool& terminate, const Options& options, double smallMinLimit, double detLim, double ctgLimit) const
-	{
-		res.resize(kpoints.size());
+		if (terminate || kpoints.empty()) return {};
+		RadialGrid radial(m_Rmax, m_pseudopotential);
+		radial.Prepare(terminate);
+		if (terminate) return {};
 
 		CG::Coefficients coeffs;
 		coeffs.PrecalculateCoefficients(lMax);
-
-		int step = ceil(static_cast<double>(kpoints.size()) / options.nrThreads);
-		if (step < 1) step = 1;
-		int nextPos;
-
-		std::launch launchType = options.nrThreads == 1 ? std::launch::deferred : std::launch::async;
-
-		for (int t = 0, startPos = 0; t < options.nrThreads; ++t, startPos = nextPos)
+		std::vector<std::vector<double>> resultsByK(kpoints.size());
+		const size_t workers = std::min<size_t>(kpoints.size(), std::max(1, options.nrThreads));
+		std::vector<std::future<void>> tasks;
+		for (size_t t = 0; t < workers; ++t)
 		{
-			if (t == options.nrThreads - 1) nextPos = kpoints.size();
-			else nextPos = startPos + step;
-
-			if (nextPos > kpoints.size()) nextPos = kpoints.size();
-
-			tasks[t] = std::async(launchType, [this, startPos, nextPos, numIntervals, minE, dE, lMax, smallMinLimit, detLim, ctgLimit, &ratios, &res, &coeffs, &terminate]()->void
-				{
-					Lambda lambda(basisVectors, realVectors, m_Rmax, m_a * m_a * m_a / 4., lMax);
-
-					// loop over k points
-					for (int k = startPos; k < nextPos && !terminate; ++k)
-					{
-						double olderDet = 0;
-						double oldDet = 0;
-
-						// loop over all energies
-						for (int posE = 0; posE < numIntervals && !terminate; ++posE)
-						{
-							const double E = minE + posE * dE;
-
-							if (IsBlowup(ratios, posE, lMax, terminate))
-							{
-								oldDet = olderDet = std::numeric_limits<double>::infinity();
-								continue;
-							}
-
-							lambda.Compute(E, kpoints[k], ratios[posE], coeffs);
-
-							const double det = lambda.Determinant().real();
-
-							GetResult(res, ratios, lambda, k, E, posE, dE, det, oldDet, olderDet, detLim, ctgLimit, smallMinLimit, lMax);
-							olderDet = oldDet;
-							oldDet = det;
-						}
-					}
-				}
-			);
+			tasks.push_back(std::async(workers == 1 ? std::launch::deferred : std::launch::async, [&, t]() {
+				Lambda lambda(basisVectors, realVectors, m_Rmax, m_a * m_a * m_a / 4., lMax);
+				for (size_t k = t; k < kpoints.size() && !terminate; k += workers)
+					FindBands(lambda, kpoints[k], basisVectors, coeffs, radial, resultsByK[k], terminate);
+			}));
 		}
-
-		for (auto& task : tasks)
-			task.get();
+		for (auto& task : tasks) task.get();
+		return resultsByK;
 	}
-
-	bool BandStructure::IsBlowup(const std::vector<std::vector<double>>& ratios, double posE, int lMax, const std::atomic_bool& terminate)
-	{
-		bool blowup = false;
-		for (int l = 0; l <= lMax && !terminate; ++l)
-		{
-			if (isnan(ratios[posE][l]) || isinf(ratios[posE][l]) || abs(ratios[posE][l]) > 300)
-			{
-				blowup = true;
-				break;
-			}
-		}
-
-		return blowup;
-	}
-
-	void BandStructure::GetResult(std::vector<std::vector<double>>& res, const std::vector<std::vector<double>>& ratios, Lambda& lambda, int k, double E, double posE, double dE, double det, double oldDet, double olderDet, double detLim, double ctgLimit, double smallMinLimit, int lMax) const
-	{
-		if (IsChangeInSign(posE, det, oldDet)) // change in sign
-		{
-			// skip over the poles of 'free' Green function, they create issues
-			if (IsOverLimits(ratios, lambda, k, E, posE, dE, det, oldDet, detLim, ctgLimit))
-			{
-				res[k].push_back(LinearInterpolation(E, dE, det, oldDet));
-			}
-		}
-		else if (IsOverLimits2(ratios, lambda, k, E, posE, dE, det, oldDet, olderDet, detLim, ctgLimit, smallMinLimit, lMax))
-		{
-			res[k].push_back(QuadraticInterpolation(E, dE, det, oldDet, olderDet));
-		}
-	}
-
-	bool BandStructure::IsOverLimits(const std::vector<std::vector<double>>& ratios, Lambda& lambda, int k, double E, double posE, double dE, double det, double oldDet, double detLim, double ctgLimit) const
-	{
-		return !isnan(det) && !isnan(oldDet) && !isinf(det) && !isinf(oldDet) && (abs(det) < detLim && abs(oldDet) < detLim) &&
-			!lambda.IsCloseToPole(E, kpoints[k], 2 * dE, ratios[posE], ctgLimit);
-	}
-
-
-	bool BandStructure::IsOverLimits2(const std::vector<std::vector<double>>& ratios, Lambda& lambda, int k, double E, double posE, double dE, double det, double oldDet, double olderDet, double detLim, double ctgLimit, double smallMinLimit, int lMax) const
-	{
-		return posE > 1 && !isnan(det) && !isnan(oldDet) && !isnan(olderDet) && !isinf(det) && !isinf(oldDet) && !isinf(olderDet) &&
-			abs(det) < detLim && abs(olderDet) < detLim &&
-			abs(oldDet) < abs(olderDet) && abs(oldDet) < abs(det) && // went over a minimum
-			abs(oldDet) < ((abs(E) > 0.3 && 3 == lMax) ? 1E-8 : 1) * smallMinLimit && // the minimum must be 'small' - for lMax = 3 I had to use this hack for high energy
-			((olderDet < 0 && oldDet < 0 && det < 0) || (olderDet > 0 && oldDet > 0 && det > 0)) && // all have the same sign, otherwise the sign change should be detected
-			!lambda.IsCloseToPole(E, kpoints[k], 2 * dE, ratios[posE], ctgLimit);
-	}
-
-
-	bool BandStructure::IsChangeInSign(double posE, double det, double oldDet)
-	{
-		return posE > 0 && det * oldDet < 0;
-	}
-
-
-
-	double BandStructure::LinearInterpolation(double E, double dE, double det, double oldDet)
-	{
-		const double val = E - dE * det / (det - oldDet);
-
-		if (!isnan(val) && !isinf(val) && val >= E - dE && val <= E)
-			return val;
-		
-		return E - 0.5 * dE;
-	}
-
-	double BandStructure::QuadraticInterpolation(double E, double dE, double det, double oldDet, double olderDet)
-	{
-		// quadratic interpolation:
-
-		// write the interpolation polynomial out of the three points:
-		// y(x) = y0(x-x1)(x-x2)/((x0-x1)(x0-x2)) + y1(x-x0)(x-x2)/((x1-x0)(x1-x2))+ y2(x-x0)(x-x1)/((x2-x0)(x2-x1)) 
-		// points: (x0, y0) = (E - 2*dE, olderDet), (x1, y1) = (E - dE, oldDet), (x2, y2) = (E, det)
-		// the minimum is where y'(x) = 0 so calculate the derivative of the polynomial, make it equal with 0, solve for x and that's the val
-
-		// TODO: check it, I derived it too fast, might have some mistakes
-		const double coef1 = olderDet * 0.5;
-		const double coef2 = -oldDet;
-		const double coef3 = det * 0.5;
-
-		//Check:
-		// the interpolation polynomial is:
-		// y(x) = coef1 (x-x1)(x-x2) / dE^2 + coef2 (x-x0)(x-x2) / dE^2+ coef3 (x-x0)(x-x1) / dE^2 
-
-		//const double val = E - dE;
-		const double val = E - 0.5 * dE * (coef1 + 2 * coef2 + 3 * coef3) / (coef1 + coef2 + coef3);
-
-		if (!isnan(val) && !isinf(val) && val >= E - 2 * dE && val <= E)
-			return val;
-
-		return val - dE;
-	}
-
-
 }

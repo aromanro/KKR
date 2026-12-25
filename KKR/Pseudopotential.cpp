@@ -1,190 +1,127 @@
 #include "Pseudopotential.h"
 
-#include <fstream>
-
-#include <iostream>
-#include <sstream>
 #include <algorithm>
-#include <cassert>
+#include <fstream>
+#include <limits>
+#include <locale>
+#include <sstream>
+#include <stdexcept>
+#include <utility>
 
 namespace KKR {
 
 	bool Pseudopotential::Load(const std::string& name)
 	{
+		Clear();
 		std::ifstream file(name);
-
 		if (!file) return false;
 
-		position.resize(0);
-		position.reserve(1602);
-		pseudopotential.resize(0);
-		pseudopotential.reserve(1602);
-
+		// Read the local BLPS format. Only publish a complete, validated table.
+		Pseudopotential table;
 		std::string line;
-
-		bool failure = false;
-
-		unsigned int lineno = 0;
-		unsigned int cnt = 1;
+		size_t lineNumber = 0;
+		size_t count = 0;
 		while (std::getline(file, line))
 		{
-			if (!line.empty())
+			if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
+			++lineNumber;
+			std::istringstream row(line);
+			row.imbue(std::locale::classic());
+			if (lineNumber == 2)
 			{
-				++lineno;
-
-				std::istringstream strstream(line);
-
-				if (2 == lineno)
-				{
-					// get Z and Zion
-					try
-					{
-						double dZ = 0;
-						double dZion = 0;
-						strstream >> dZ >> dZion;
-						Z = static_cast<unsigned int>(dZ);
-						Zion = static_cast<unsigned int>(dZion);
-					}
-					catch (...)
-					{
-						failure = true;
-						break;
-					}
-
-					continue;
-				}
-				else if (lineno < 8) continue;
-
-				unsigned int counter;
-				double radius;
-				double potential;
-
-				try {
-					strstream >> counter >> radius >> potential;
-				}
-				catch (...)
-				{
-					failure = true;
-					break;
-				}
-
-				if (counter != cnt)
-				{
-					failure = true;
-					break;
-				}
-
-				++cnt;
-
-				position.push_back(radius);
-				pseudopotential.push_back(potential);
-
-				maxRadius = std::max(radius, maxRadius);
+				double atom, ion;
+				if (!(row >> atom >> ion) || !std::isfinite(atom) || !std::isfinite(ion) ||
+					ion <= 0 || ion > atom || atom > (std::numeric_limits<unsigned int>::max)() ||
+					std::trunc(atom) != atom || std::trunc(ion) != ion)
+					return false;
+				table.Z = static_cast<unsigned int>(atom);
+				table.Zion = static_cast<unsigned int>(ion);
+			}
+			else if (lineNumber == 3)
+			{
+				int code, exchange, lmax, local, points;
+				if (!(row >> code >> exchange >> lmax >> local >> points) || points < 2)
+					return false;
+				count = static_cast<size_t>(points);
+			}
+			else if (lineNumber >= 8)
+			{
+				size_t index;
+				double radius, value;
+				if (!(row >> index >> radius >> value) || index != table.position.size() + 1 || index > count ||
+					!std::isfinite(radius) || !std::isfinite(value) ||
+					(table.position.empty() ? radius != 0. : radius <= table.position.back()))
+					return false;
+				table.position.push_back(radius);
+				table.pseudopotential.push_back(value);
 			}
 		}
 
-		if (position.size() >= 2)
-		{
-			const double increment = position.back() - *(position.end() - 2);
-			maxRadius += 500*increment;
-			position.push_back(maxRadius);
-			pseudopotential.push_back(Zion/maxRadius);
-		}
+		if (file.bad() || count == 0 || table.position.size() != count) return false;
+		table.maxRadius = table.position.back();
+		table.ComputeSpline();
+		for (double derivative : table.z)
+			if (!std::isfinite(derivative)) return false;
 
-		if (!failure) 
-		{
-			valid = true;
-			ComputeSpline();
-		}
-		else Clear();
-
-		return !failure;
+		table.valid = true;
+		*this = std::move(table);
+		return true;
 	}
-
 
 	void Pseudopotential::ComputeSpline()
 	{
-		if (position.size() < 3) return;
+		// Natural cubic spline. The endpoint second derivatives are zero.
+		const size_t n = position.size();
+		h.resize(n - 1);
+		z.assign(n, 0.);
+		for (size_t i = 0; i + 1 < n; ++i)
+			h[i] = position[i + 1] - position[i];
 
-		const unsigned int size = (unsigned int)position.size();
-
-		std::vector<double> b(size - 1ULL);
-		std::vector<double> v(size - 2ULL);
-		std::vector<double> u(size - 2ULL);
-
-		h.resize(size - 1ULL);
-		z.resize(size);
-
-		z[0] = z[size - 1ULL] = 0;
-
-		for (unsigned int i = 0; i < size - 1; ++i)
+		// Eliminate the subdiagonal, storing the right hand side in z.
+		std::vector<double> diagonal(n);
+		for (size_t i = 1; i + 1 < n; ++i)
 		{
-			h[i] = position[i + 1ULL] - position[i];
-			b[i] = (pseudopotential[i+1ULL] - pseudopotential[i]) / h[i];
-		
-			if (i)
+			diagonal[i] = 2. * (h[i - 1] + h[i]);
+			z[i] = 6. * ((pseudopotential[i + 1] - pseudopotential[i]) / h[i]
+				- (pseudopotential[i] - pseudopotential[i - 1]) / h[i - 1]);
+			if (i > 1)
 			{
-				v[i - 1ULL] = 2. * (h[i] + h[i - 1ULL]);
-				u[i - 1ULL] = 6. * (b[i] - b[i - 1ULL]);
+				const double factor = h[i - 1] / diagonal[i - 1];
+				diagonal[i] -= factor * h[i - 1];
+				z[i] -= factor * z[i - 1];
 			}
 		}
 
-		// Gaussian elimination for tridiagonal system
-
-		// elimination
-		std::vector<double> vbar(size - 2);
-
-		vbar[0] = v[0];
-		for (unsigned int i = 1; i < size - 2; ++i)
-		{
-			const double m = h[i - 1ULL] / v[i - 1ULL];
-			
-			vbar[i] = v[i] - m * h[i - 1ULL];
-			u[i] -= m * u[i - 1ULL];
-		}
-
-		// backward substitution
-		z[size - 2] = u[size - 3ULL] / vbar[size - 3ULL];
-		for (int i = size - 3; i > 0; --i)
-			z[i] = (u[i - 1ULL] - h[i - 1ULL] * z[i + 1ULL]) / vbar[i - 1ULL];
+		for (size_t i = n - 2; i > 0; --i)
+			z[i] = (z[i] - h[i] * z[i + 1]) / diagonal[i];
 	}
 
-
-	double Pseudopotential::Interpolate(size_t interval, double x) const
+	double Pseudopotential::Interpolate(size_t i, double x) const
 	{
-		const double xmt = x - position[interval];
-		const double tmx = position[interval + 1ULL] - x;
-
-		return z[interval + 1ULL] / (6. * h[interval]) * xmt * xmt * xmt + z[interval] / (6. * h[interval]) * tmx * tmx * tmx
-			+ (pseudopotential[interval + 1ULL] / h[interval] - z[interval + 1ULL] / 6. * h[interval]) * xmt
-			+ (pseudopotential[interval] / h[interval] - z[interval] / 6. * h[interval]) * tmx;
+		const double a = (position[i + 1] - x) / h[i];
+		const double b = (x - position[i]) / h[i];
+		return a * pseudopotential[i] + b * pseudopotential[i + 1]
+			+ h[i] * h[i] / 6. * ((a * a - 1.) * a * z[i] + (b * b - 1.) * b * z[i + 1]);
 	}
 
 	size_t Pseudopotential::GetIndex(double x) const
 	{
-		auto it = std::upper_bound(position.begin(), position.end(), x);
-		if (it != position.begin()) --it;
-
-		return std::distance(position.begin(), it);
+		const auto end = std::upper_bound(position.begin(), position.end(), x);
+		return std::distance(position.begin(), end) - 1;
 	}
-
 
 	double Pseudopotential::Value(double x) const
 	{
-		if (x >= maxRadius) return Zion/x;
-
+		if (!valid) throw std::logic_error("No pseudopotential has been loaded");
+		if (!(x >= 0.) || !std::isfinite(x)) throw std::invalid_argument("Invalid pseudopotential radius");
+		if (x > maxRadius) return -static_cast<double>(Zion) / x;
+		if (x == maxRadius) return pseudopotential.back();
 		return Interpolate(GetIndex(x), x);
 	}
 
 	void Pseudopotential::Clear()
 	{
-		valid = false;
-		Zion = 0; 
-		Z = 0;
-		maxRadius = 0;
-		// clean up data, too
-		position.resize(0);
-		pseudopotential.resize(0);
+		*this = Pseudopotential();
 	}
 
 }

@@ -1,4 +1,5 @@
 #include "KKRFrame.h"
+#include "ChemUtils.h"
 
 #include "OptionsFrame.h"
 
@@ -316,7 +317,7 @@ void KKRFrame::StopThreads(bool cancel)
 	SetTitle("Finished - KKR");
 
 	if (!cancel)
-		ConfigureVTK("Cu", bandStructure.results, bandStructure.symmetryPointsPositions, bandStructure.GetPath());
+		ConfigureVTK(Chemistry::ChemUtils::GetAtomNameForZ(bandStructure.GetAtomicNumber()), bandStructure.results, bandStructure.symmetryPointsPositions, bandStructure.GetPath());
 
 	if (wxIsBusy()) wxEndBusyCursor();
 }

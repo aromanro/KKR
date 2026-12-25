@@ -3,11 +3,62 @@
 #include <math.h>
 
 #include <cassert>
+#include <limits>
+#include <stdexcept>
 
 #include "Lambda.h"
 
 namespace KKR
 {
+	namespace
+	{
+		// J_l = j_l(kappa R) / kappa^l. Its power series is real for either
+		// sign of q = kappa^2 and avoids cancellation in upward recursion near zero.
+		double RegularBessel(int l, double q, double R)
+		{
+			double term = 1.;
+			for (int i = 1; i <= l; ++i) term *= R / (2 * i + 1);
+			double sum = term;
+			for (int s = 1; s <= 64; ++s)
+			{
+				term *= -q * R * R / (2. * s * (2 * l + 2 * s + 1));
+				sum += term;
+				if (std::abs(term) <= std::numeric_limits<double>::epsilon() * std::abs(sum)) break;
+			}
+			return sum;
+		}
+
+		// N_l = kappa^(l+1) n_l(kappa R). Return N_l and N_(l+1).
+		std::pair<double, double> IrregularBessel(int l, double q, double R)
+		{
+			const double k = std::sqrt(std::abs(q));
+			const double x = k * R;
+			double n = -(q >= 0 ? std::cos(x) : std::cosh(x)) / R;
+			double next = (n - k * (q >= 0 ? std::sin(x) : -std::sinh(x))) / R;
+			for (int i = 1; i <= l; ++i)
+			{
+				const double prev = n;
+				n = next;
+				next = (2 * i + 1) * n / R - q * prev;
+			}
+			return { n, next };
+		}
+
+		double MatchingDenominator(int l, double q, double R, double ratio)
+		{
+			return ((l + 1.) / R - ratio) * RegularBessel(l, q, R) - q * RegularBessel(l + 1, q, R);
+		}
+	}
+
+	double Lambda::ScatteringTerm(double E, double R, int l, double ratio)
+	{
+		const double q = 2. * E;
+		const auto [n, next] = IrregularBessel(l, q, R);
+		// At a node of the radial wavefunction the ratio diverges, but N/J does not.
+		if (std::isinf(ratio)) return n / RegularBessel(l, q, R);
+		return (((l + 1.) / R - ratio) * n - next) / MatchingDenominator(l, q, R, ratio);
+	}
+
 	bool Lambda::IsCloseToPole(double E, const Vector3D<double>& k, double limit, const std::vector<double>& ratios, double limit2) const
 	{
 		// singular points of the free Green function:
@@ -21,35 +72,29 @@ namespace KKR
 				return true;
 		}
 
-		// also for cotangent of the phase shift:
-
-		const std::complex<double> kappa((E >= 0 ? sqrt(2. * E) : 0), (E < 0 ? sqrt(-2. * E) : 0));
-		const std::complex<double> kappaR = kappa * m_R;
-
-		for (unsigned int l = 0; l < ratios.size(); ++l)
-		{
-			const double logDeriv = ratios[l] - m_oneOverR;
-
-			const std::complex<double> check = SpecialFunctions::Bessel::jderiv(l, kappaR) * kappa - SpecialFunctions::Bessel::j(l, kappaR) * logDeriv;
-
-			if (abs(check) < limit2)
+		// Remove the kappa^l factor before testing for a phase-shift pole.
+		for (int l = 0; l < static_cast<int>(ratios.size()); ++l)
+			if (std::abs(MatchingDenominator(l, 2. * E, m_R, ratios[l])) < limit2)
 				return true;
-		}
-
 		return false;
 	}
 
-
 	std::complex<double> Lambda::D(double E, const Vector3D<double>& k, int L, int M, const CG::Coefficients& coeffs) const
+	{
+		if (E == 0. && L > 0) throw std::domain_error("Unscaled D is singular at zero energy");
+		const auto value = ScaledD(E, k, L, M, coeffs);
+		if (L == 0) return value;
+		const std::complex<double> kappa = std::sqrt(std::complex<double>(2. * E, 0.));
+		return value / std::pow(kappa, L);
+	}
+
+	std::complex<double> Lambda::ScaledD(double E, const Vector3D<double>& k, int L, int M, const CG::Coefficients& coeffs) const
 	{
 		//const double eta = 1.56;
 		const double eta = 4. * M_PI / std::pow(m_cellVolume, 2. / 3.);
 		const double inveta = 1. / eta;
 		const double invCellVolume = 1. / m_cellVolume;
 
-		const std::complex<double> kappa((E >= 0 ? sqrt(2. * E) : 0), (E < 0 ? sqrt(-2. * E) : 0));
-
-		const std::complex<double> kappamL = std::pow(kappa, -L);
 		const std::complex<double> I(0, 1);
 		const std::complex<double> iL = std::pow(I, L);
 		const double twoE = 2. * E;
@@ -66,7 +111,6 @@ namespace KKR
 		// and uncomment one that generates more vectors, like GenerateBasisVectorsMaxSize(8, 3) or higher
 		// the convergence is not very good especially for big energies
 		// I didn't play enough with this, so eta is probably far from optimum
-		// it also probably interferes with the code that tries to avoid spurious results due of singularities and so on
 
 
 		std::complex<double> D(0, 0);
@@ -85,6 +129,7 @@ namespace KKR
 			D += SpecialFunctions::Bessel::j(L, kn_length * m_R) / Eminuskn2 * Y * std::exp(Eminuskn2 / 5000.);
 		}
 
+		const std::complex<double> kappa = std::sqrt(std::complex<double>(2. * E, 0.));
 		const std::complex<double> kappaR = kappa * m_R;
 
 		D *= 4. * M_PI / (m_cellVolume * SpecialFunctions::Bessel::j(L, kappaR));
@@ -96,11 +141,12 @@ namespace KKR
 			D += kappa / (4. * M_PI * std::tan(kappaR));
 		}
 
-		return D;
+		return D * std::pow(kappa, L);
 
 		*/
 
-		// The three terms for Ewald summation:
+		// Evaluate kappa^L D directly. The powers removed from the first two
+		// Ewald terms cancel in the matrix, including at the origin.
 
 		// **************** first term ******************************************************************************************
 
@@ -120,7 +166,7 @@ namespace KKR
 			D1 += std::pow(kn_length, L) * std::exp(-kn2 * inveta) / Eminuskn2 * Y;
 		}
 
-		D1 *= 4. * M_PI * invCellVolume * kappamL * std::exp(EpEta);
+		D1 *= 4. * M_PI * invCellVolume * std::exp(EpEta);
 
 
 		// **************** second term ******************************************************************************************
@@ -163,7 +209,7 @@ namespace KKR
 			oldLength2 = rs2;
 		}
 
-		D2 *= 1. / sqrt(M_PI) * std::pow(-2, L + 1) * iL * kappamL;
+		D2 *= 1. / sqrt(M_PI) * std::pow(-2, L + 1) * iL;
 
 		// **************** third term ******************************************************************************************
 
@@ -186,27 +232,29 @@ namespace KKR
 	}
 
 
-	inline std::unordered_map<std::pair<int, int>, std::complex<double>, PairHash<int, int>> Lambda::ComputeDmap(double E, const Vector3D<double>& k, const CG::Coefficients& coeffs)
+	Lambda::DMap Lambda::ComputeDmap(double E, const Vector3D<double>& k, const CG::Coefficients& coeffs, bool scaled) const
 	{
-		std::unordered_map<std::pair<int, int>, std::complex<double>, PairHash<int, int>> Dmap;
+		DMap Dmap;
 		for (int L = 0; L <= 2 * m_lMax; ++L)
 		{
 			// first compute for the non negative M
 			for (int M = 0; M <= L; ++M)
 			{
-				const std::complex<double> Dval = D(E, k, L, M, coeffs);
+				const std::complex<double> Dval = scaled ? ScaledD(E, k, L, M, coeffs) : D(E, k, L, M, coeffs);
 				if (Dval != std::complex<double>(0, 0))
 					Dmap[std::make_pair(L, M)] = Dval;
 			}
 
-			// for the negative M, use the non negative value already calculated
+			// Conjugating kappa^(-L) adds (-1)^L for imaginary kappa.
+			// The scaled coefficients have no such factor.
+			const int parity = !scaled && E < 0 ? L : 0;
 
 			for (int M = -L; M < 0; ++M)
 			{
 				auto ind = std::make_pair(L, -M);
 				const auto it = Dmap.find(ind);
 				if (it != Dmap.end())
-					Dmap[std::make_pair(L, M)] = pow(-1, -M) * std::conj(it->second);
+					Dmap[std::make_pair(L, M)] = ((parity - M) % 2 ? -1. : 1.) * std::conj(it->second);
 			}
 		}
 
@@ -215,23 +263,19 @@ namespace KKR
 
 	void Lambda::Compute(double E, const Vector3D<double>& k, const std::vector<double>& ratios, const CG::Coefficients& coeffs)
 	{
-		const std::complex<double> kappa((E >= 0 ? sqrt(2. * E) : 0), (E < 0 ? sqrt(-2. * E) : 0));
-		const std::complex<double> kappaR = kappa * m_R;
-
-		// precalculate D values
-		std::unordered_map<std::pair<int, int>, std::complex<double>, PairHash<int, int>> Dmap = ComputeDmap(E, k, coeffs);
-
+		if (ratios.size() != static_cast<size_t>(m_lMax + 1))
+			throw std::invalid_argument("KKR needs one radial derivative per angular momentum channel");
+		// Multiply row l and column lp by kappa^l and kappa^lp. The
+		// remaining power l + lp - L is always even and nonnegative.
+		const DMap Dmap = ComputeDmap(E, k, coeffs, true);
+		std::vector<double> powers(m_lMax + 1, 1.);
+		for (int i = 1; i <= m_lMax; ++i) powers[i] = powers[i - 1] * (2. * E);
 		const std::complex<double> I(0, 1);
 
-		int i = 0; // the index for l, m
+		int i = 0;
 		for (int l = 0; l <= m_lMax; ++l)
 		{
-			const auto nderiv = SpecialFunctions::Bessel::nderiv(l, kappaR);
-			const auto jderiv = SpecialFunctions::Bessel::jderiv(l, kappaR);
-			const auto nval = SpecialFunctions::Bessel::n(l, kappaR);
-			const auto jval = SpecialFunctions::Bessel::j(l, kappaR);
-			const auto kappanderiv = kappa * nderiv;
-			const auto kappajderiv = kappa * jderiv;
+			const double phase = ScatteringTerm(E, m_R, l, ratios[l]);
 
 			for (int m = -l; m <= l; ++m)
 			{
@@ -257,32 +301,32 @@ namespace KKR
 							{
 								const auto it = Dmap.find(std::make_pair(L, mmp));
 								if (it != Dmap.end())
-									A += it->second * C;
+									A += it->second * (C * powers[(lplp - L) / 2]);
 							}
 						}
 
 						A *= 4. * M_PI * std::pow(I, lmlp);
 
 						if (i == j)
-						{
-							const double logDeriv = ratios[l] - m_oneOverR;
-
-							const std::complex<double> ctgPhaseShift = (kappanderiv - nval * logDeriv) / (kappajderiv - jval * logDeriv);
-							Lmat(i, i) = A + kappa * ctgPhaseShift;
-						}
+							Lmat(i, i) = A.real() + phase;
 						else
 						{
 							Lmat(i, j) = A;
 							Lmat(j, i) = std::conj(A);
 						}
-
 						++j;
 					}
 				}
-
 				++i;
 			}
 		}
 	}
 
+	int Lambda::NegativeEigenvalues() const
+	{
+		if (!Lmat.allFinite()) throw std::runtime_error("Non-finite KKR matrix");
+		Eigen::SelfAdjointEigenSolver<Eigen::MatrixXcd> solver(Lmat, Eigen::EigenvaluesOnly);
+		if (solver.info() != Eigen::Success) throw std::runtime_error("KKR diagonalization failed");
+		return static_cast<int>((solver.eigenvalues().array() < 0.).count());
+	}
 }

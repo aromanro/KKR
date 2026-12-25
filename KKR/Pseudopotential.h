@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -52,6 +53,7 @@ namespace KKR {
 		}
 
 
+		// Toy Al model. Inside 2.675 Bohr this is constant. Use Load and Value for tabulated Al.
 		static double VAl(double R)
 		{
 			return VDumb(3, R, 2.675, 1.3905 * 0.5);
