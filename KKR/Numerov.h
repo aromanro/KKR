@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <vector>
 #include <algorithm>
 #include <cmath>
@@ -15,6 +16,15 @@ namespace KKR {
 
 		std::vector<double> m_potentialValues;
 	};
+
+
+	// Derivative with respect to the grid index at the last of five consecutive nodes.
+	// Fourth order and one-sided, there are no values beyond the muffin-tin boundary.
+	// Divide it by GetDerivativeStep to have the radial derivative.
+	inline double LastNodeDerivative(const double* u)
+	{
+		return (3. * u[0] - 16. * u[1] + 36. * u[2] - 48. * u[3] + 25. * u[4]) / 12.;
+	}
 
 
 	class NumerovFunctionRegularGrid
@@ -158,9 +168,10 @@ namespace KKR {
 			return GetPosition(maxIndex);
 		}
 
+		// dr/di at the node, r = Rp * (exp(i * delta) - 1)
 		inline double GetDerivativeStep(int posIndex, double /*h*/) const
 		{
-			return Rp * exp(posIndex * m_delta) * -std::expm1(-m_delta);
+			return Rp * m_delta * exp(posIndex * m_delta);
 		}
 
 		inline double GetWavefunctionValue(size_t posIndex, double value) const
@@ -203,10 +214,17 @@ namespace KKR {
 		inline double SolveSchrodinger(double endPoint, unsigned int l, double E, long int steps)
 		{
 			steps = prepareGrid(endPoint, steps);
+			if (steps < 4)
+				throw std::invalid_argument("The logarithmic derivative needs at least four intervals.");
 
-			double oldSolution = 0.;
 			double position = h;
 			double solution = function.GetBoundaryValueZero(position, l);
+
+			// The wavefunction at the last five nodes. It is zero at r = 0.
+			const long int tailStart = steps - 4;
+			std::array<double, 5> tail{};
+			if (tailStart <= 1) tail[1 - tailStart] = function.GetWavefunctionValue(1, solution);
+
 			double funcVal = function(l, E, position, 1);
 			double w = (1 - h2p12 * funcVal) * solution;
 			// Accumulate curvature in the first difference to retain precision on fine grids.
@@ -219,17 +237,15 @@ namespace KKR {
 				position = h * i;
 				funcVal = function(l, E, position, i);
 
-				oldSolution = solution;
 				solution = getU(w, funcVal);
 
 				if (!std::isfinite(solution))
 					return std::numeric_limits<double>::infinity();
-			}
-			
-			const double realSolution = function.GetWavefunctionValue(steps, solution);
-			const double prevSolution = function.GetWavefunctionValue(steps - 1ULL, oldSolution);
 
-			return (realSolution - prevSolution) / (function.GetDerivativeStep(steps, h) * realSolution);
+				if (i >= tailStart) tail[i - tailStart] = function.GetWavefunctionValue(i, solution);
+			}
+
+			return LastNodeDerivative(tail.data()) / (function.GetDerivativeStep(steps, h) * tail.back());
 		}
 
 		NumerovFunction function;
