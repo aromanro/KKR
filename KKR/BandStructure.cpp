@@ -11,7 +11,7 @@ namespace KKR
 		constexpr double minEnergy = -0.05;
 		constexpr double energyStep = 0.001;
 		constexpr int intervals = 850; // include the 0.8 Ha endpoint
-		constexpr int lMax = 2; // s, p, d channels
+		constexpr int lMax = 3; // s, p, d, f channels - 2 works quite well, but 3 is way more precise
 		constexpr int radialIntervals = 2000;
 		constexpr double deltaGrid = 0.005;
 		constexpr double energyTolerance = 1E-9;
